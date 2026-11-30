@@ -68,10 +68,15 @@ PER_CAMERA = ('T_imu_cam', 'intrinsics', 'resolution')
 # Kalibr timeshift_cam_imu of each ZED (mean of its left and right camera) [ns], recovered from the
 # cam_time_offset_ns of the files above (mean over their cameras). The right ZED was not calibrated at
 # SVGA (None): left out of the mean, as in svga/zedx_4stereo_calib_zed_real.json.
+# svga left: Kalibr of 2026-11-30 (left_cameras_imu_2026-11-30-camchain-imucam.yaml, written into the
+# svga files by scripts/zed_pair_from_kalibr.py); before: 2901755.
 PAIR_TIME_OFFSET_NS = {
-    'svga': {'front': 3051634, 'rear': 3457916, 'left': 2901755, 'right': None},
+    'svga': {'front': 3051634, 'rear': 3457916, 'left': 4166689, 'right': None},
     '1080p': {'front': 3093210, 'rear': 4662360, 'left': 3781773, 'right': 4952353},
 }
+# offset of a set whose ZEDs are all uncalibrated (svga right alone): the mean of front, rear and left
+# before the left recalibration, kept so that the right-only setup does not change
+UNCALIBRATED_TIME_OFFSET_NS = {'svga': 3137102}
 
 
 def parse_arms(value):
@@ -96,8 +101,7 @@ def make_calib(resolution, arms):
     for key in keys:
         value[key] = [value[key][i] for i in cams]
     offsets = [PAIR_TIME_OFFSET_NS[resolution][a] for a in arms]
-    offsets = [o for o in offsets if o is not None] or \
-        [o for o in PAIR_TIME_OFFSET_NS[resolution].values() if o is not None]
+    offsets = [o for o in offsets if o is not None] or [UNCALIBRATED_TIME_OFFSET_NS[resolution]]
     value['cam_time_offset_ns'] = round(sum(offsets) / len(offsets))
     out = os.path.join(tempfile.gettempdir(),
                        f'basalt_zedx_real_{resolution}_{"_".join(arms)}_calib.json')
