@@ -5,7 +5,10 @@ Same rule as the existing config/<res>/zedx_*_calib_zed_real.json entries (recti
   - both cameras of the ZED get one rotation, the mean of the two Kalibr rotations
   - the ZED centre is the mean of the two Kalibr camera positions, and the two cameras sit at
     -/+ baseline/2 along the x axis of that rotation (baseline = Kalibr camera distance)
-  - intrinsics stay the ZED factory values of the rectified camera_info (already in the files)
+  - intrinsics stay the ZED factory values of the rectified camera_info (already in the files), unless
+    --intrinsics fx,cx,cy gives the camera_info of a ZED whose rectification changed (fx = fy, both images)
+  - --baseline [m] (camera_info -Tx / fx) replaces the Kalibr camera distance: the rectified images have the
+    camera_info baseline, Kalibr's estimate is a few mm off
   - the ZED time offset is the mean of the two Kalibr timeshift_cam_imu (t_imu = t_cam + shift);
     cam_time_offset_ns of each file = mean over its ZEDs (PAIR_TIME_OFFSET_NS, also to update in
     launch/vio_composed_zedx_real.launch.py)
@@ -46,7 +49,7 @@ def matrix(q):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-def zed_pair(camchain):
+def zed_pair(camchain, baseline=None):
     """T_imu_cam of the left and right camera (shared rotation) and the mean time offset [ns]."""
     with open(camchain) as f:
         k = yaml.safe_load(f)
@@ -59,7 +62,7 @@ def zed_pair(camchain):
         qs[1] = -qs[1]
     q = (qs[0] + qs[1]) / np.linalg.norm(qs[0] + qs[1])
     centre = (T[0][:3, 3] + T[1][:3, 3]) / 2
-    half = matrix(q)[:, 0] * np.linalg.norm(T[1][:3, 3] - T[0][:3, 3]) / 2
+    half = matrix(q)[:, 0] * (baseline or np.linalg.norm(T[1][:3, 3] - T[0][:3, 3])) / 2
     poses = [dict(zip(('px', 'py', 'pz', 'qx', 'qy', 'qz', 'qw'), [*map(float, p), *map(float, q)]))
              for p in (centre - half, centre + half)]
     offset = round(np.mean([k[c]['timeshift_cam_imu'] for c in ('cam0', 'cam1')]) * 1e9)
@@ -74,8 +77,10 @@ def main():
     ap.add_argument('--res', default='svga')
     ap.add_argument('--offsets', default='', help='time offsets [ns] of the other ZEDs, e.g. '
                     'front=3051634,rear=3457916 (ZEDs not given are left out of the file mean)')
+    ap.add_argument('--intrinsics', help='fx,cx,cy of the rectified camera_info (both images, fy = fx)')
+    ap.add_argument('--baseline', type=float, help='stereo baseline [m] of the camera_info (-Tx / fx)')
     args = ap.parse_args()
-    poses, offset = zed_pair(args.camchain)
+    poses, offset = zed_pair(args.camchain, args.baseline)
     offsets = {a: int(v) for a, v in (i.split('=') for i in args.offsets.split(',') if i)}
     offsets[args.arm] = offset
     print(f'{args.arm}: time offset {offset} ns, baseline '
@@ -89,6 +94,10 @@ def main():
         v = calib['value0']
         i = 2 * arms.index(args.arm)
         v['T_imu_cam'][i:i + 2] = poses
+        if args.intrinsics:
+            fx, cx, cy = map(float, args.intrinsics.split(','))
+            for cam in v['intrinsics'][i:i + 2]:
+                cam['intrinsics'].update(fx=fx, fy=fx, cx=cx, cy=cy)
         known = [offsets[a] for a in arms if a in offsets]
         v['cam_time_offset_ns'] = round(sum(known) / len(known))
         text = json.dumps(calib, indent=4)
