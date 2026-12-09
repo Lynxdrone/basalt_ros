@@ -23,18 +23,13 @@ find_package(ament_cmake_ros REQUIRED)
 find_package(TBB REQUIRED)
 find_package(OpenCV REQUIRED core imgproc calib3d highgui)
 
-find_package(cereal REQUIRED)
-find_package(Sophus REQUIRED)
-find_package(basalt-headers REQUIRED)
+# basalt (from basalt_wrapper) brings basalt-headers, Sophus and cereal
 find_package(basalt REQUIRED)
 
 find_package(realsense2 QUIET)  # optional
 
-# Do not pick up the system EIGEN3 since basalt is built with
-# its own version of Eigen and you cannot mix and match Eigen versions.
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-# hopefully insisting on "MODULE" below causes system Eigen to be ignored
-find_package(EIGEN3 MODULE REQUIRED)
+# basalt is built against the system Eigen (same as the rest of ROS)
+find_package(Eigen3 REQUIRED NO_MODULE)
 
 
 set(ROS2_DEPENDENCIES
