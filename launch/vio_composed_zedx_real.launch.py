@@ -66,6 +66,11 @@ SETUPS = {
     '8': (['front', 'rear', 'left', 'right'], 'zedx_4stereo_calib_zed_real.json'),
 }
 
+# VIO config keys that older config files do not have (basalt keeps its default when absent):
+# vio_new_kf_per_pair (keyframe when any stereo pair tracks less than vio_new_kf_keypoints_thresh),
+# vio_new_kf_min_pair_points (pairs with fewer points are not considered)
+OPTIONAL_CONFIG_KEYS = ('config.vio_new_kf_per_pair', 'config.vio_new_kf_min_pair_points')
+
 # ZED of the rig, in calibration order (also the order of zedx_4stereo_calib_zed_real.json)
 ARMS = ('front', 'rear', 'left', 'right')
 # calibration entries with one element per camera
@@ -164,10 +169,10 @@ def config_with_overrides(config_file, overrides):
             raise RuntimeError(f"overrides: expected key=value, got '{item}'")
         key, val = (x.strip() for x in item.split('=', 1))
         key = key if key.startswith('config.') else 'config.' + key
-        if key not in value:
+        if key not in value and key not in OPTIONAL_CONFIG_KEYS:
             raise RuntimeError(f"overrides: no '{key}' in {path}")
         val = yaml.safe_load(val)
-        if isinstance(value[key], float) and isinstance(val, int) and not isinstance(val, bool):
+        if isinstance(value.get(key), float) and isinstance(val, int) and not isinstance(val, bool):
             val = float(val)
         value[key] = val
     fd, out = tempfile.mkstemp(prefix='basalt_vio_config_override_', suffix='.json')
@@ -232,7 +237,9 @@ def launch_setup(context, *args, **kwargs):
          'use_sim_time': use_sim_time}
     frontend_parameters = {
         **common_parameters,
-        **{'sync_tolerance': sync_tolerance}}
+        **{'sync_tolerance': sync_tolerance,
+           'camera_timeout': float(LaunchConfig('camera_timeout').perform(context)),
+           'stats_period': float(LaunchConfig('stats_period').perform(context))}}
     backend_parameters = {**common_parameters,
                           **{'has_split_accel_and_gyro_topics': False,
                              'world_frame_id': LaunchConfig('world_frame'),
@@ -341,6 +348,11 @@ def generate_launch_description():
                   description='frame of the published VIO odometry'),
         LaunchArg('sync_tolerance', default_value=['0.02'],
                   description='max stamp difference [s] of the images of a frame'),
+        LaunchArg('camera_timeout', default_value=['0.5'],
+                  description='a camera without image for that long [s] is left out of the frames '
+                  '(dropped out ZED: VIO goes on with the other ones) until it is back; 0: wait for every camera'),
+        LaunchArg('stats_period', default_value=['10.0'],
+                  description='wall period [s] of the frontend [images] / [tracking] statistics logs; 0: off'),
         LaunchArg('use_sim_time', default_value=['false'],
                   description='use /clock (true with a bag played with --clock)'),
         LaunchArg('composed', default_value=['false'],

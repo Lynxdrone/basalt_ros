@@ -20,16 +20,21 @@
 #include <tbb/concurrent_queue.h>
 
 #include <basalt_vio_msgs/msg/optical_flow_result.hpp>
+#include <chrono>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <thread>
+#include <vector>
 
 namespace basalt_ros
 {
 class OpticalFlowPublisher
 {
 public:
-  OpticalFlowPublisher(rclcpp::Node * node, const std::string & topic);
+  // stats_period_s > 0: points per camera / stereo pair logged with that
+  // wall period
+  OpticalFlowPublisher(
+    rclcpp::Node * node, const std::string & topic, double stats_period_s = 0.0);
 
   tbb::concurrent_bounded_queue<basalt::OpticalFlowResult::Ptr> *
   getInputQueue()
@@ -40,6 +45,7 @@ public:
 
 private:
   void processingThread();
+  void addStats(const basalt::OpticalFlowResult & data);
   // ----- variables --
   rclcpp::Node * node_;
   std::string topic_;
@@ -47,6 +53,13 @@ private:
     pub_;
   tbb::concurrent_bounded_queue<basalt::OpticalFlowResult::Ptr> inputQueue_;
   std::thread thread_;
+  // statistics since the last log (processing thread only)
+  double statsPeriodS_{0};
+  std::chrono::steady_clock::time_point lastStats_;
+  uint64_t statFrames_{0};
+  std::vector<uint64_t> statPoints_;   // observations per camera
+  std::vector<uint64_t> statStereo_;   // per pair: points seen by both cameras
+  std::vector<uint64_t> statEmpty_;    // per camera: frames without any point
 };
 }  // namespace basalt_ros
 #endif  // BASALT_ROS__OPTICAL_FLOW_PUBLISHER_HPP_

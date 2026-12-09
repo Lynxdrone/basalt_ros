@@ -15,7 +15,9 @@
 
 #include "basalt_ros/image_subscriber.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <sstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -32,32 +34,138 @@ static int64_t to_ns(const builtin_interfaces::msg::Time & t)
 
 ImageSubscriber::ImageSubscriber(
   rclcpp::Node * node, const std::vector<std::string> & topics,
-  int64_t sync_tolerance_ns)
-: node_(node), syncToleranceNs_(sync_tolerance_ns)
+  int64_t sync_tolerance_ns, int64_t camera_timeout_ns, double stats_period_s)
+: node_(node),
+  syncToleranceNs_(sync_tolerance_ns),
+  cameraTimeoutNs_(camera_timeout_ns),
+  camLastNs_(topics.size(), -1),
+  camDead_(topics.size(), false),
+  statImages_(topics.size(), 0),
+  statStale_(topics.size(), 0)
 {
+  std::string list;
   for (size_t cam = 0; cam < topics.size(); cam++) {
     subs_.push_back(node_->create_subscription<Image>(
       topics[cam], 10, [this, cam](const ImageConstPtr msg) {
         imageCallback(cam, msg);
       }));
+    list += "\n  cam " + std::to_string(cam) + ": " + subs_.back()->get_topic_name();
   }
+  RCLCPP_INFO_STREAM(
+    node_->get_logger(),
+    topics.size() << " image topics (stereo pairs (0,1), (2,3), ...), sync tolerance "
+                  << syncToleranceNs_ * 1e-6 << " ms, camera timeout "
+                  << (cameraTimeoutNs_ > 0 ? std::to_string(cameraTimeoutNs_ * 1e-9) + " s"
+                                           : std::string("off (wait for every camera)"))
+                  << ":" << list);
   lastTime_ = node_->now();
+  if (stats_period_s > 0) {
+    statsTimer_ = node_->create_wall_timer(
+      std::chrono::duration<double>(stats_period_s), [this]() { logStats(); });
+  }
+}
+
+static int64_t frame_stamp(const std::vector<sensor_msgs::msg::Image::ConstSharedPtr> & f)
+{
+  // stamp of the first camera with an image (camera 0 when it has one)
+  for (const auto & m : f) {
+    if (m) {
+      return to_ns(m->header.stamp);
+    }
+  }
+  return -1;
+}
+
+void ImageSubscriber::updateDeadCameras()
+{
+  if (cameraTimeoutNs_ <= 0) {
+    return;
+  }
+  for (size_t cam = 0; cam < camDead_.size(); cam++) {
+    const bool dead = latestNs_ - camLastNs_[cam] > cameraTimeoutNs_;
+    if (dead != camDead_[cam]) {
+      camDead_[cam] = dead;
+      if (dead) {
+        RCLCPP_WARN_STREAM(
+          node_->get_logger(),
+          "cam " << cam << " (" << subs_[cam]->get_topic_name() << "): no image for "
+                 << (latestNs_ - camLastNs_[cam]) * 1e-9
+                 << " s, frames are sent without it");
+      } else {
+        RCLCPP_INFO_STREAM(
+          node_->get_logger(),
+          "cam " << cam << " (" << subs_[cam]->get_topic_name() << ") is back");
+      }
+    }
+  }
+}
+
+bool ImageSubscriber::isComplete(const Frame & f) const
+{
+  for (size_t cam = 0; cam < f.size(); cam++) {
+    if (!f[cam] && !camDead_[cam]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void ImageSubscriber::collectFrames(std::vector<Frame> * frames)
+{
+  for (auto p = pending_.begin(); p != pending_.end();) {
+    if (!isComplete(p->second)) {
+      ++p;
+      continue;
+    }
+    // older frames can no longer complete: dropped
+    statIncomplete_ += std::distance(pending_.begin(), p);
+    const Frame & f = p->second;
+    const int64_t t = frame_stamp(f);
+    if (t > lastFrameNs_) {
+      int64_t t_min = t, t_max = t;
+      bool partial = false;
+      for (const auto & m : f) {
+        if (m) {
+          t_min = std::min(t_min, to_ns(m->header.stamp));
+          t_max = std::max(t_max, to_ns(m->header.stamp));
+        } else {
+          partial = true;
+        }
+      }
+      statMaxSpreadNs_ = std::max(statMaxSpreadNs_, t_max - t_min);
+      statFrames_++;
+      statPartial_ += partial ? 1 : 0;
+      lastFrameNs_ = t;
+      frames->push_back(f);
+    }
+    p = pending_.erase(pending_.begin(), std::next(p));
+  }
 }
 
 void ImageSubscriber::imageCallback(size_t cam, const ImageConstPtr & img)
 {
-  std::vector<ImageConstPtr> frame;
+  std::vector<Frame> frames;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const int64_t t = to_ns(img->header.stamp);
+    statImages_[cam]++;
     if (t <= lastFrameNs_) {
       // basalt needs strictly increasing frame stamps (the ZED sim repeats some)
+      statStale_[cam]++;
       RCLCPP_WARN_STREAM_THROTTLE(
         node_->get_logger(), *node_->get_clock(), 5000,
         "dropping image " << t << " of cam " << cam
                           << ", not newer than last frame " << lastFrameNs_);
       return;
     }
+    if (latestNs_ < 0) {
+      // first image: every camera starts its timeout now
+      std::fill(camLastNs_.begin(), camLastNs_.end(), t);
+    }
+    camLastNs_[cam] = std::max(camLastNs_[cam], t);
+    latestNs_ = std::max(latestNs_, t);
+    updateDeadCameras();
+
     auto it = pending_.end();
     for (auto p = pending_.begin(); p != pending_.end(); ++p) {
       if (std::llabs(p->first - t) <= syncToleranceNs_ && !p->second[cam]) {
@@ -66,36 +174,58 @@ void ImageSubscriber::imageCallback(size_t cam, const ImageConstPtr & img)
       }
     }
     if (it == pending_.end()) {
-      it = pending_.emplace(t, std::vector<ImageConstPtr>(subs_.size())).first;
+      it = pending_.emplace(t, Frame(subs_.size())).first;
       if (it->second[cam]) {
         return;  // same stamp twice from this camera
       }
     }
     it->second[cam] = img;
-    for (const auto & m : it->second) {
-      if (!m) {
-        if (pending_.size() > MAX_PENDING_FRAMES) {
-          pending_.erase(pending_.begin());
-        }
-        return;
-      }
+    collectFrames(&frames);
+    while (pending_.size() > MAX_PENDING_FRAMES) {
+      pending_.erase(pending_.begin());
+      statIncomplete_++;
     }
-    frame = it->second;
-    lastFrameNs_ = std::max(lastFrameNs_, to_ns(frame[0]->header.stamp));
-    // older frames can no longer complete
-    pending_.erase(pending_.begin(), std::next(it));
   }
-  callback(frame);
+  for (const auto & f : frames) {
+    callback(f);
+  }
 }
 
-void ImageSubscriber::callback(const std::vector<ImageConstPtr> & msg)
+void ImageSubscriber::logStats()
+{
+  std::ostringstream ss;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ss << "frames " << statFrames_ << " (partial " << statPartial_ << "), dropped incomplete "
+       << statIncomplete_ << ", queue drops " << statQueueDrops_ << ", max stamp spread "
+       << statMaxSpreadNs_ * 1e-6 << " ms, pending " << pending_.size() << " | images/cam:";
+    for (size_t cam = 0; cam < statImages_.size(); cam++) {
+      ss << " " << cam << ":" << statImages_[cam];
+      if (statStale_[cam]) {
+        ss << "(stale " << statStale_[cam] << ")";
+      }
+      if (camDead_[cam]) {
+        ss << "(DEAD)";
+      }
+      statImages_[cam] = statStale_[cam] = 0;
+    }
+    statFrames_ = statPartial_ = statIncomplete_ = statQueueDrops_ = 0;
+    statMaxSpreadNs_ = 0;
+  }
+  RCLCPP_INFO_STREAM(node_->get_logger(), "[images] " << ss.str());
+}
+
+void ImageSubscriber::callback(const Frame & msg)
 {
   basalt::OpticalFlowInput::Ptr data(new basalt::OpticalFlowInput);
 
   const size_t NUM_CAMS = msg.size();
   data->img_data.resize(NUM_CAMS);
-  data->t_ns = to_ns(msg[0]->header.stamp);
+  data->t_ns = frame_stamp(msg);
   for (size_t i = 0; i < NUM_CAMS; i++) {
+    if (!msg[i]) {
+      continue;  // camera dropped out: null image, skipped by the optical flow
+    }
     const auto & img = *msg[i];
     data->img_data[i].exposure =
       0;  /// XXX  RS2_FRAME_METADATA_ACTUAL_EXPOSURE * 1e-6
@@ -151,6 +281,10 @@ void ImageSubscriber::callback(const std::vector<ImageConstPtr> & msg)
 
   if (queue_) {
     if (!queue_->try_push(data)) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        statQueueDrops_++;
+      }
       RCLCPP_WARN_STREAM(
         node_->get_logger(),
         "image frame " << data->t_ns << " dropped due to queue overflow");

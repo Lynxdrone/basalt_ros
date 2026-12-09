@@ -15,12 +15,16 @@
 
 #include "basalt_ros/optical_flow_publisher.hpp"
 
+#include <algorithm>
+#include <sstream>
+
 namespace basalt_ros
 {
 OpticalFlowPublisher::OpticalFlowPublisher(
-  rclcpp::Node * node, const std::string & topic)
-: node_(node), topic_(topic)
+  rclcpp::Node * node, const std::string & topic, double stats_period_s)
+: node_(node), topic_(topic), statsPeriodS_(stats_period_s)
 {
+  lastStats_ = std::chrono::steady_clock::now();
   pub_ =
     node_->create_publisher<basalt_vio_msgs::msg::OpticalFlowResult>(topic, 10);
 }
@@ -32,6 +36,9 @@ void OpticalFlowPublisher::processingThread()
     inputQueue_.pop(data);
     if (!data) {
       break;  // done!
+    }
+    if (statsPeriodS_ > 0) {
+      addStats(*data);
     }
     if (node_->count_subscribers(topic_) != 0) {
       basalt_vio_msgs::msg::OpticalFlowResult msg;
@@ -59,6 +66,52 @@ void OpticalFlowPublisher::processingThread()
       pub_->publish(msg);
     }
   }
+}
+
+void OpticalFlowPublisher::addStats(const basalt::OpticalFlowResult & data)
+{
+  const size_t n = data.observations.size();
+  if (statPoints_.size() != n) {
+    statPoints_.assign(n, 0);
+    statEmpty_.assign(n, 0);
+    statStereo_.assign((n + 1) / 2, 0);
+  }
+  statFrames_++;
+  for (size_t c = 0; c < n; c++) {
+    const auto & obs = data.observations[c];
+    statPoints_[c] += obs.size();
+    statEmpty_[c] += obs.empty() ? 1 : 0;
+    if (c % 2 == 0 && c + 1 < n) {
+      for (const auto & kv : data.observations[c + 1]) {
+        statStereo_[c / 2] += obs.count(kv.first);
+      }
+    }
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (std::chrono::duration<double>(now - lastStats_).count() < statsPeriodS_) {
+    return;
+  }
+  std::ostringstream ss;
+  ss << "[tracking] " << statFrames_ << " frames, mean points per pair (cam0 cam1 stereo):";
+  const double f = std::max<uint64_t>(statFrames_, 1);
+  for (size_t c = 0; c < n; c += 2) {
+    ss << " | pair " << c / 2 << ": " << static_cast<int>(statPoints_[c] / f);
+    if (c + 1 < n) {
+      ss << " " << static_cast<int>(statPoints_[c + 1] / f) << " "
+         << static_cast<int>(statStereo_[c / 2] / f);
+    }
+    for (size_t k = c; k < std::min(c + 2, n); k++) {
+      if (statEmpty_[k]) {
+        ss << " (cam " << k << " empty in " << statEmpty_[k] << " frames)";
+      }
+    }
+  }
+  RCLCPP_INFO_STREAM(node_->get_logger(), ss.str());
+  statFrames_ = 0;
+  std::fill(statPoints_.begin(), statPoints_.end(), 0);
+  std::fill(statStereo_.begin(), statStereo_.end(), 0);
+  std::fill(statEmpty_.begin(), statEmpty_.end(), 0);
+  lastStats_ = now;
 }
 
 void OpticalFlowPublisher::start()
