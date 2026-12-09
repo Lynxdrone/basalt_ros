@@ -32,6 +32,11 @@
 # <tmp>/basalt_zedx_real_<resolution>_<arms>_calib.json, with cam_time_offset_ns = mean of the
 # Kalibr time offsets of its ZED (PAIR_TIME_OFFSET_NS, same rule as the files above).
 #
+# Tuning (tuning:=true, default): the official setting of the ZED set, amiad_nav/config/vio_tuning.yaml
+# (basalt: <set>: config, values replacing those of config_file; calib, IMU noise replacing that of the
+# calibration file), generated from the evaluation (amiad_analyze_vio/tune_kalibr1207.py official).
+# overrides:=... is applied on top. tuning:=false: config_file and the calibration as they are.
+#
 #   ros2 launch amiad_nav onboard.launch.py        # cameras, IMU, rover URDF (imu_link -> base_link TF)
 #   ros2 launch basalt_ros vio_composed_zedx_real.launch.py resolution:=1080p num_cameras:=4
 #   ros2 launch basalt_ros vio_composed_zedx_real.launch.py resolution:=svga cameras:=left,right
@@ -112,6 +117,39 @@ def make_calib(resolution, arms):
     return out
 
 
+def load_tuning(arms):
+    """official setting of the ZED set (amiad_nav/config/vio_tuning.yaml, basalt part), {} if none"""
+    import yaml
+    try:
+        path = os.path.join(get_package_share_directory('amiad_nav'), 'config', 'vio_tuning.yaml')
+    except Exception:  # amiad_nav not installed here: source tree next to this package
+        path = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..',
+                                             'amiad_nav', 'config', 'vio_tuning.yaml'))
+    if not os.path.isfile(path):
+        return {}, path
+    name = 'all' if len(arms) == len(ARMS) else '_'.join(arms)
+    with open(path) as f:
+        return (yaml.safe_load(f) or {}).get('basalt', {}).get(name, {}), path
+
+
+def calib_with_values(calib_file, values):
+    """Copy of the calibration with the IMU noise values replaced (same value on the 3 axes); returns its
+    absolute path (in the temp folder)."""
+    path = calib_file if os.path.isabs(calib_file) else os.path.join(
+        get_package_share_directory('basalt_ros'), 'config', calib_file)
+    with open(path) as f:
+        calib = json.load(f)
+    for key, val in values.items():
+        if key not in calib['value0']:
+            raise RuntimeError(f"tuning calib: no '{key}' in {path}")
+        old = calib['value0'][key]
+        calib['value0'][key] = [float(val)] * len(old) if isinstance(old, list) else float(val)
+    fd, out = tempfile.mkstemp(prefix='basalt_calib_tuned_', suffix='.json')
+    with os.fdopen(fd, 'w') as f:
+        json.dump(calib, f, indent=4)
+    return out
+
+
 def config_with_overrides(config_file, overrides):
     """Copy of the VIO config (config.<key> of value0) with 'key=value;key=value' replaced (JSON /
     YAML typed values, 'config.' optional); returns its absolute path (in the temp folder)."""
@@ -170,11 +208,24 @@ def launch_setup(context, *args, **kwargs):
     sync_tolerance = float(LaunchConfig('sync_tolerance').perform(context))
     config_file = LaunchConfig('config_file').perform(context).strip()
     overrides = LaunchConfig('overrides').perform(context).strip().strip('\'"')
+    if overrides.lower() == 'none':
+        overrides = ''
     override_info = []
-    if overrides and overrides.lower() != 'none':
+    if LaunchConfig('tuning').perform(context).lower() == 'true':
+        tuning, tuning_path = load_tuning(arms)
+        if tuning:
+            tuned = ';'.join(f'{k}={json.dumps(v)}' for k, v in tuning.get('config', {}).items())
+            overrides = ';'.join(x for x in (tuned, overrides) if x)   # overrides:= last, it wins
+            if tuning.get('calib'):
+                calib_file = calib_with_values(calib_file, tuning['calib'])
+            override_info.append(LogInfo(msg=f"[basalt] tuning {tuning.get('label')} of {'_'.join(arms)} "
+                                             f"(max drift {tuning.get('drift_max')} %, {tuning_path})"))
+        else:
+            override_info.append(LogInfo(msg=f"[basalt] no tuning for {'_'.join(arms)} in {tuning_path}"))
+    if overrides:
         base_config = config_file
         config_file = config_with_overrides(base_config, overrides)
-        override_info = [LogInfo(msg=f'[basalt] overrides {overrides} -> {config_file} (from {base_config})')]
+        override_info.append(LogInfo(msg=f'[basalt] overrides {overrides} -> {config_file} (from {base_config})'))
     common_parameters = \
         {'calibration_file': pkg_file(calib_file),
          'vio_config_file': pkg_file(config_file),
@@ -266,6 +317,9 @@ def generate_launch_description():
                   '(overrides resolution and num_cameras; must match num_cameras)'),
         LaunchArg('config_file', default_value=['zedx_vio_config_best2.json'],
                   description='vio config file'),
+        LaunchArg('tuning', default_value=['true'],
+                  description='true: official setting of the ZED set (amiad_nav/config/vio_tuning.yaml) '
+                  'applied to config_file and the calibration; false: them as they are'),
         LaunchArg('overrides', default_value=[''],
                   description='VIO config values replaced in a copy of config_file, '
                   '"key=value;..." e.g. "vio_obs_std_dev=0.3;vio_max_kfs=10" (parameter sweeps)'),
