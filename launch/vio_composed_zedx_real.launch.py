@@ -82,8 +82,10 @@ PER_CAMERA = ('T_imu_cam', 'intrinsics', 'resolution')
 # svga files by scripts/zed_pair_from_kalibr.py); before: 2901755.
 # svga rear and left: Kalibr of 2026-12-07 (config/kalibr/{rear,left}_cameras_imu_calib_2026-12-07-camchain-imucam.yaml);
 # before: rear 3457916, left 4166689.
+# svga front: Kalibr of 2026-12-14 (config/kalibr/front_cameras_imu_calib_2026-12-14-camchain-imucam.yaml,
+# baseline 0.11963 m of the rectified camera_info); before: front 3051634.
 PAIR_TIME_OFFSET_NS = {
-    'svga': {'front': 3051634, 'rear': 2125574, 'left': -2250288, 'right': None},
+    'svga': {'front': 4601896, 'rear': 2125574, 'left': -2250288, 'right': None},
     '1080p': {'front': 3093210, 'rear': 4662360, 'left': 3781773, 'right': 4952353},
 }
 # offset of a set whose ZEDs are all uncalibrated (svga right alone): the mean of front, rear and left

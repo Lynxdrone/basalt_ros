@@ -155,7 +155,8 @@ ament_target_dependencies(viz_flow_node ${ROS2_DEPENDENCIES})
 
 
 # --- realsense tools ---
-if(realsense2_FOUND)
+# get_calibration also needs basalt built with realsense support (basalt::basalt_rs_t265)
+if(realsense2_FOUND AND TARGET basalt::basalt_rs_t265)
   add_executable(get_calibration src/get_calibration.cpp)
   target_link_libraries(get_calibration basalt::basalt basalt::basalt_rs_t265
     ${TBB_LIBRARIES} realsense2::realsense2)
