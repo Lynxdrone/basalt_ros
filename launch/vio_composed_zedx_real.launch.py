@@ -41,6 +41,12 @@
 #   ros2 launch basalt_ros vio_composed_zedx_real.launch.py resolution:=1080p num_cameras:=4
 #   ros2 launch basalt_ros vio_composed_zedx_real.launch.py resolution:=svga cameras:=left,right
 #
+# FLIR Blackfly S pair: camera 'blackfly' (cameras:=blackfly, cameras:=front,blackfly, ...; always the last pair),
+# images /stereo/blackfly_{left,right}/rect/image of amiad_nav blackfly_rectify.py (onboard.launch.py, or
+# blackfly_rectify.launch.py for a bag replay): rectified pinhole pair, stamps in IMU time. Calibration
+# config/blackfly_stereo_calib_real.json (amiad_nav/scripts/tools/gen_blackfly_rectification.py), the same at both
+# resolutions, merged with the ZED ones; its time offset 0 enters the mean of the set like a ZED's.
+#
 
 import json
 import os
@@ -73,6 +79,9 @@ OPTIONAL_CONFIG_KEYS = ('config.vio_new_kf_per_pair', 'config.vio_new_kf_min_pai
 
 # ZED of the rig, in calibration order (also the order of zedx_4stereo_calib_zed_real.json)
 ARMS = ('front', 'rear', 'left', 'right')
+# every stereo pair of a set: the ZED, then the rectified FLIR Blackfly S pair
+CAMERAS = ARMS + ('blackfly',)
+BLACKFLY_CALIB = 'blackfly_stereo_calib_real.json'
 # calibration entries with one element per camera
 PER_CAMERA = ('T_imu_cam', 'intrinsics', 'resolution')
 # Kalibr timeshift_cam_imu of each ZED (mean of its left and right camera) [ns], recovered from the
@@ -82,9 +91,11 @@ PER_CAMERA = ('T_imu_cam', 'intrinsics', 'resolution')
 # svga files by scripts/zed_pair_from_kalibr.py); before: 2901755.
 # svga rear and left: Kalibr of 2026-12-07 (config/kalibr/{rear,left}_cameras_imu_calib_2026-12-07-camchain-imucam.yaml);
 # before: rear 3457916, left 4166689.
+# svga front: Kalibr before 2026-12-14 (official again since 2026-12-15); the Kalibr of 2026-12-14
+# (config/kalibr/front_cameras_imu_calib_2026-12-14-camchain-imucam.yaml, 4601896) was worse with the other ZEDs.
 PAIR_TIME_OFFSET_NS = {
-    'svga': {'front': 3051634, 'rear': 2125574, 'left': -2250288, 'right': None},
-    '1080p': {'front': 3093210, 'rear': 4662360, 'left': 3781773, 'right': 4952353},
+    'svga': {'front': 3051634, 'rear': 2125574, 'left': -2250288, 'right': None, 'blackfly': 0},
+    '1080p': {'front': 3093210, 'rear': 4662360, 'left': 3781773, 'right': 4952353, 'blackfly': 0},
 }
 # offset of a set whose ZEDs are all uncalibrated (svga right alone): the mean of front, rear and left
 # before the left recalibration, kept so that the right-only setup does not change
@@ -92,23 +103,36 @@ UNCALIBRATED_TIME_OFFSET_NS = {'svga': 3137102}
 
 
 def parse_arms(value):
-    """'right, rear,rear' -> ['rear', 'right'] (rig order, no duplicates)."""
+    """'right, rear,rear' -> ['rear', 'right'] (rig order, blackfly last, no duplicates)."""
     names = {a.strip() for a in value.split(',') if a.strip()}
-    if not names or names - set(ARMS):
-        raise RuntimeError(f"cameras must be a comma separated list of {list(ARMS)}, got '{value}'")
-    return [a for a in ARMS if a in names]
+    if not names or names - set(CAMERAS):
+        raise RuntimeError(f"cameras must be a comma separated list of {list(CAMERAS)}, got '{value}'")
+    return [a for a in CAMERAS if a in names]
+
+
+def image_topic(arm, side):
+    if arm == 'blackfly':
+        return f'/stereo/blackfly_{side}/rect/image'
+    return f'/zed_{arm}/zed_node/{side}/gray/rect/image'
 
 
 def make_calib(resolution, arms):
-    """Calibration of arms extracted from the 4 stereo one; returns its absolute path."""
-    src = os.path.join(get_package_share_directory('basalt_ros'), 'config', resolution,
-                       'zedx_4stereo_calib_zed_real.json')
+    """Calibration of arms extracted from the 4 stereo one (+ the Blackfly pair file); returns its absolute path."""
+    config = os.path.join(get_package_share_directory('basalt_ros'), 'config')
+    src = os.path.join(config, resolution, 'zedx_4stereo_calib_zed_real.json')
     with open(src) as f:
         calib = json.load(f)
     value = calib['value0']
     if len(value['T_imu_cam']) != 2 * len(ARMS):
         raise RuntimeError(f'{src}: {len(value["T_imu_cam"])} cameras, expected {2 * len(ARMS)}')
-    cams = [2 * ARMS.index(arm) + side for arm in arms for side in (0, 1)]
+    if 'blackfly' in arms:
+        # the Blackfly pair after the 4 ZED, IMU noise of the ZED file
+        with open(os.path.join(config, BLACKFLY_CALIB)) as f:
+            bf = json.load(f)['value0']
+        for key in PER_CAMERA:
+            value[key] = value[key] + bf[key]
+        value['vignette'] = []
+    cams = [2 * CAMERAS.index(arm) + side for arm in arms for side in (0, 1)]
     keys = list(PER_CAMERA) + (['vignette'] if len(value.get('vignette', [])) == 2 * len(ARMS) else [])
     for key in keys:
         value[key] = [value[key][i] for i in cams]
@@ -132,7 +156,7 @@ def load_tuning(arms):
                                              'amiad_nav', 'config', 'vio_tuning.yaml'))
     if not os.path.isfile(path):
         return {}, path
-    name = 'all' if len(arms) == len(ARMS) else '_'.join(arms)
+    name = 'all' if tuple(arms) == ARMS else '_'.join(arms)
     with open(path) as f:
         return (yaml.safe_load(f) or {}).get('basalt', {}).get(name, {}), path
 
@@ -250,8 +274,7 @@ def launch_setup(context, *args, **kwargs):
 
     # frontend inputs (vio_frontend.cpp): 2 cameras -> left_image, right_image;
     # more -> image_0, image_1, ... in calibration order
-    topics = [f'/zed_{arm}/zed_node/{side}/gray/rect/image'
-              for arm in arms for side in ('left', 'right')]
+    topics = [image_topic(arm, side) for arm in arms for side in ('left', 'right')]
     if len(topics) == 2:
         frontend_remappings = list(zip(('left_image', 'right_image'), topics))
     else:
@@ -317,7 +340,8 @@ def generate_launch_description():
                   description='2 (front), 4 (+ rear), 6 (+ left) or 8 (+ right): '
                   'ZED X images, 2 per stereo pair'),
         LaunchArg('cameras', default_value=[''],
-                  description=f'ZED set, comma separated among {list(ARMS)} (e.g. left,right); '
+                  description=f'camera set, comma separated among {list(CAMERAS)} (e.g. left,right, '
+                  'blackfly, front,blackfly); '
                   'overrides num_cameras. Empty: num_cameras'),
         LaunchArg('calib_file', default_value=[''],
                   description='camera-IMU calibration file relative to basalt_ros/config '
