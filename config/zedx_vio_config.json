@@ -8,7 +8,7 @@
         "config.optical_flow_type": "frame_to_frame",
 
         "// config.optical_flow_detection_grid_size": "Cell size in pixels of the regular grid used for FAST detection. Each cell with no tracked point gets one new corner, the one with the best FAST response (Sec. VI-a, the paper uses 50 px). Smaller = more features (30 px suits the higher ZED X resolution).",
-        "config.optical_flow_detection_grid_size": 30,
+        "config.optical_flow_detection_grid_size": 40,
 
         "// config.optical_flow_max_recovered_dist2": "Forward-backward consistency check (Sec. IV-A). Each patch is tracked current->target and back again. If the squared pixel distance between the start point and the point it returns to is above this value, the track is rejected as an outlier (0.04 px^2 = 0.2 px).",
         "config.optical_flow_max_recovered_dist2": 0.04,
